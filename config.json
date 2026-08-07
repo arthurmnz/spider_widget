@@ -1,0 +1,17 @@
+{
+  "window": {
+    "width": 320,
+    "height": 480,
+    "x": 850,
+    "y": 0
+  },
+
+  "animation": {
+    "fps": 60
+  },
+
+  "sprite": {
+    "width": 448,
+    "height": 448
+  }
+}
