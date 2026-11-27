@@ -1,3 +1,4 @@
+import ctypes
 import random
 import sys
 import json
@@ -13,11 +14,179 @@ with open("config.json") as f:
 
 WIDTH = config["window"]["width"]
 HEIGHT = config["window"]["height"]
+PIN_TO_DESKTOP = config["window"].get("pin_to_desktop", False)
 
 SPRITE_W = config["sprite"]["width"]
 SPRITE_H = config["sprite"]["height"]
 
 FPS = config["animation"]["fps"]
+
+WM_SPAWN_WORKER = 0x052C
+SMTO_NORMAL = 0x0000
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+
+
+def _configure_win32_api(user32, wintypes):
+    """Configura assinaturas Win32 em ctypes para compatibilidade 32/64 bits."""
+    wnd_enum_proc = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+        wintypes.BOOL,
+        wintypes.HWND,
+        wintypes.LPARAM,
+    )
+
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+    user32.EnumWindows.argtypes = [wnd_enum_proc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+
+    user32.FindWindowExW.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+    ]
+    user32.FindWindowExW.restype = wintypes.HWND
+
+    user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+    user32.SetParent.restype = wintypes.HWND
+
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+
+    return wnd_enum_proc
+
+
+def _find_desktop_host_hwnd(user32, wnd_enum_proc, progman):
+    """Localiza o WorkerW da área de trabalho ou faz fallback para Progman."""
+    workerw_hwnd = None
+
+    def enum_windows_callback(hwnd, _lparam):
+        nonlocal workerw_hwnd
+        shell_view = user32.FindWindowExW(hwnd, 0, "SHELLDLL_DefView", None)
+        if not shell_view:
+            return True
+
+        # No Windows 11 24H2+, o WorkerW do papel de parede pode ser filho direto de Progman.
+        if hwnd == progman:
+            child_workerw = user32.FindWindowExW(progman, 0, "WorkerW", None)
+            if child_workerw:
+                workerw_hwnd = child_workerw
+                return False
+
+        sibling_workerw = user32.FindWindowExW(0, hwnd, "WorkerW", None)
+        if sibling_workerw:
+            workerw_hwnd = sibling_workerw
+            return False
+
+        return True
+
+    callback = wnd_enum_proc(enum_windows_callback)
+    user32.EnumWindows(callback, 0)
+
+    if not workerw_hwnd:
+        workerw_hwnd = user32.FindWindowExW(progman, 0, "WorkerW", None)
+
+    return workerw_hwnd or progman
+
+
+def pin_to_windows_desktop(widget):
+    """Anexa o widget à camada da área de trabalho do Windows (WorkerW/Progman)."""
+    if sys.platform != "win32":
+        return False
+
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        wnd_enum_proc = _configure_win32_api(user32, wintypes)
+
+        progman = user32.FindWindowW("Progman", None)
+        if not progman:
+            print(
+                "Aviso: janela Progman não encontrada; não foi possível fixar o widget na área de trabalho."
+            )
+            return False
+
+        result = ctypes.c_size_t()
+        sent = user32.SendMessageTimeoutW(
+            progman,
+            WM_SPAWN_WORKER,
+            0,
+            0,
+            SMTO_NORMAL,
+            1000,
+            ctypes.byref(result),
+        )
+        if not sent:
+            print(
+                "Aviso: falha ao enviar mensagem 0x052C para Progman; tentando localizar WorkerW/Progman mesmo assim."
+            )
+
+        target_hwnd = _find_desktop_host_hwnd(user32, wnd_enum_proc, progman)
+        if not target_hwnd:
+            print(
+                "Aviso: nenhuma janela WorkerW ou Progman encontrada para fixar o widget."
+            )
+            return False
+
+        child_hwnd = int(widget.winId())
+        if not child_hwnd:
+            print(
+                "Aviso: identificador de janela (winId) inválido; não foi possível fixar o widget."
+            )
+            return False
+
+        kernel32 = getattr(ctypes.windll, "kernel32", None)
+        if kernel32 is not None:
+            kernel32.SetLastError.argtypes = [wintypes.DWORD]
+            kernel32.GetLastError.restype = wintypes.DWORD
+            kernel32.SetLastError(0)
+
+        prev_parent = user32.SetParent(child_hwnd, target_hwnd)
+        if not prev_parent and kernel32 is not None:
+            last_error = kernel32.GetLastError()
+            if isinstance(last_error, int) and last_error != 0:
+                print(
+                    f"Aviso: SetParent falhou ao fixar widget na área de trabalho (erro Win32: {last_error})."
+                )
+                return False
+
+        user32.SetWindowPos(
+            child_hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        widget.move(0, 0)
+        return True
+    except Exception as exc:
+        print(f"Aviso: erro ao fixar widget na área de trabalho do Windows: {exc}")
+        return False
 
 
 class SpiderWidget(QWidget):
@@ -189,11 +358,20 @@ class SpiderWidget(QWidget):
         painter.end()
 
 
-app = QApplication(sys.argv)
+def main():
+    """Inicializa a aplicação Qt, exibe o widget e fixa na área de trabalho quando configurado."""
+    app = QApplication(sys.argv)
 
-widget = SpiderWidget()
-widget.show()
+    widget = SpiderWidget()
+    widget.show()
 
-QTimer.singleShot(100, lambda: widget.move(0, 0))
+    if PIN_TO_DESKTOP:
+        pin_to_windows_desktop(widget)
 
-sys.exit(app.exec())
+    QTimer.singleShot(100, lambda: widget.move(0, 0))
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
