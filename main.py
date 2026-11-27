@@ -113,8 +113,7 @@ def _find_desktop_host_hwnd(user32, wnd_enum_proc, progman):
 
 def pin_to_windows_desktop(widget):
     """Anexa o widget à camada da área de trabalho do Windows (WorkerW/Progman)."""
-    if sys.platform != "win32":
-        return False
+    
 
     try:
         from ctypes import wintypes
